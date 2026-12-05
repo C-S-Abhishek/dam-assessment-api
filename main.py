@@ -1,96 +1,161 @@
+import hmac
+import logging
 import os
+from functools import lru_cache
+from datetime import datetime, timedelta, timezone
+
 import jwt
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
 
-app = FastAPI()
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("dam-assessment-api")
 
-# Allow your frontend to talk to this backend
+app = FastAPI(title="Dam Assessment API")
+
+allowed_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "https://c-s-abhishek.github.io,http://localhost:3000,http://127.0.0.1:5500"
+    ).split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
-# --- SECURITY & DATABASE CONFIGURATION ---
-SECRET_KEY = os.getenv("SECRET_KEY", "super_secret_dam_encryption_key_2024")
+security = HTTPBearer(auto_error=True)
 
-# This is your active Supabase connection!
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres.zwfiedglfwjqptlhdquf:zncnLEXt98z5T5yL@aws-1-ap-northeast-1.pooler.supabase.com:6543/postgres")
 
-engine = create_engine(DATABASE_URL)
-security = HTTPBearer()
+def required_env(name: str) -> str:
+    value = os.getenv(name)
+    if not value:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Server configuration is incomplete ({name}). Contact the administrator."
+        )
+    return value
 
-# --- SECURITY PROTOCOL (JWT) ---
+
+def constant_time_equal(candidate: str, expected: str) -> bool:
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+@lru_cache(maxsize=1)
+def get_engine():
+    database_url = required_env("DATABASE_URL")
+    if database_url.startswith("postgres://"):
+        database_url = database_url.replace("postgres://", "postgresql://", 1)
+    return create_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_recycle=300,
+        pool_size=3,
+        max_overflow=2,
+        connect_args={"connect_timeout": 10},
+    )
+
+
 def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    secret = required_env("SECRET_KEY")
     try:
-        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=["HS256"])
+        payload = jwt.decode(
+            credentials.credentials,
+            secret,
+            algorithms=["HS256"],
+            options={"require": ["exp", "iat", "role"]},
+        )
+        if payload.get("role") not in {"admin", "inspector"}:
+            raise HTTPException(status_code=401, detail="Invalid access role.")
         return payload
     except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Token expired. Please log in again.")
+        raise HTTPException(status_code=401, detail="Session expired. Please log in again.")
     except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid token. Access denied.")
+        raise HTTPException(status_code=401, detail="Invalid session. Please log in again.")
 
-# --- API ENDPOINTS ---
+
+@app.get("/health")
+@app.get("/api/health")
+async def health():
+    return {"status": "ok"}
+
+
 @app.post("/api/login")
 async def login(credentials: dict):
-    """Verifies credentials securely on the server and issues a JWT token."""
-    username = credentials.get("username")
-    password = credentials.get("password")
-    
-    if username == "admin" and password == "admin":
-        token = jwt.encode({"role": "admin"}, SECRET_KEY, algorithm="HS256")
-        return {"status": "success", "token": token, "role": "admin"}
-    elif username == "inspector" and password == "insp":
-        token = jwt.encode({"role": "inspector"}, SECRET_KEY, algorithm="HS256")
-        return {"status": "success", "token": token, "role": "inspector"}
-    
-    raise HTTPException(status_code=401, detail="Invalid Username or Password")
+    username = str(credentials.get("username") or "")
+    password = str(credentials.get("password") or "")
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="Username and password are required.")
+
+    admin_user = required_env("ADMIN_USERNAME")
+    admin_password = required_env("ADMIN_PASSWORD")
+    inspector_user = required_env("INSPECTOR_USERNAME")
+    inspector_password = required_env("INSPECTOR_PASSWORD")
+
+    role = None
+    if constant_time_equal(username, admin_user) and constant_time_equal(password, admin_password):
+        role = "admin"
+    elif constant_time_equal(username, inspector_user) and constant_time_equal(password, inspector_password):
+        role = "inspector"
+
+    if role is None:
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {"role": role, "iat": now, "exp": now + timedelta(hours=8)},
+        required_env("SECRET_KEY"),
+        algorithm="HS256",
+    )
+    return {"status": "success", "token": token, "role": role}
+
 
 @app.post("/api/sync")
 async def sync_data(request: Request, token: dict = Depends(verify_token)):
-    """Receives offline data from the tablet and saves it permanently to PostgreSQL."""
     data = await request.json()
-    if 'assessments' not in data or not data['assessments']:
+    assessments = data.get("assessments")
+    if not isinstance(assessments, list) or not assessments:
         return {"status": "empty"}
-    
-    # Structure the data into a Pandas DataFrame
-    df = pd.DataFrame(data['assessments'], columns=[
-        "Dam Name", "Segment/System", "Seg Weight", "Range", "Height", "Location", 
-        "Component", "Loc Weight", "Defect", "Severity Rank", "Norm Rank", 
+
+    columns = [
+        "Dam Name", "Segment/System", "Seg Weight", "Range", "Height", "Location",
+        "Component", "Loc Weight", "Defect", "Severity Rank", "Norm Rank",
         "Defect Weight", "DSI", "Weighted DSI", "Image (Base64)"
-    ])
-    
+    ]
     try:
-        # Push to Cloud PostgreSQL Database
-        df.to_sql('assessments', engine, if_exists='append', index=False)
-        return {"status": "success"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        df = pd.DataFrame(assessments, columns=columns)
+        with get_engine().begin() as connection:
+            df.to_sql("assessments", connection, if_exists="append", index=False, method="multi", chunksize=250)
+        return {"status": "success", "inserted": len(df)}
+    except (SQLAlchemyError, ValueError):
+        logger.exception("Assessment sync failed")
+        raise HTTPException(status_code=503, detail="Could not save assessments. Please retry when the server is available.")
+
 
 @app.get("/api/assessments")
 async def get_assessments(token: dict = Depends(verify_token)):
-    """Fetches all historical data securely for the Admin Dashboard."""
     try:
-        df = pd.read_sql_table('assessments', engine)
-        
-        # Rename columns so the frontend JavaScript understands them
+        with get_engine().connect() as connection:
+            df = pd.read_sql_query(text('SELECT * FROM assessments'), connection)
         df = df.rename(columns={
             "Dam Name": "damName", "Segment/System": "segment", "Seg Weight": "segWeight",
-            "Range": "range", "Height": "height", "Location": "location", 
+            "Range": "range", "Height": "height", "Location": "location",
             "Component": "component", "Loc Weight": "locWeight", "Defect": "defect",
             "Severity Rank": "rank", "Norm Rank": "normRank", "Defect Weight": "defectWeight",
             "DSI": "dsi", "Weighted DSI": "weightedDsi", "Image (Base64)": "image"
         })
-        
-        df = df.fillna("") # Prevent null errors
-        records = df.to_dict(orient='records')
+        df = df.fillna("")
+        records = df.to_dict(orient="records")
         return {"status": "success", "total_records": len(records), "data": records}
-    except Exception as e:
-        # If the table is empty/doesn't exist yet
-        return {"status": "success", "data": []}
+    except SQLAlchemyError:
+        logger.exception("Assessment retrieval failed")
+        raise HTTPException(status_code=503, detail="Could not retrieve assessments. Please retry later.")
