@@ -96,10 +96,10 @@ async def login(credentials: dict):
     if not username or not password:
         raise HTTPException(status_code=400, detail="Username and password are required.")
 
-    admin_user = required_env("ADMIN_USERNAME")
-    admin_password = required_env("ADMIN_PASSWORD")
-    inspector_user = required_env("INSPECTOR_USERNAME")
-    inspector_password = required_env("INSPECTOR_PASSWORD")
+    admin_user = required_env("admin")
+    admin_password = required_env("admin")
+    inspector_user = required_env("insp")
+    inspector_password = required_env("insp")
 
     role = None
     if constant_time_equal(username, admin_user) and constant_time_equal(password, admin_password):
