@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Enterprise Dam Assessment Portal</title>
     <!-- Chart.js for Admin Analytics -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <!-- LocalForage (IndexedDB) to bypass the 5MB browser storage limit -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/localforage/1.10.0/localforage.min.js"></script>
+    <script defer src="https://cdnjs.cloudflare.com/ajax/libs/localforage/1.10.0/localforage.min.js"></script>
     
     <style>
         /* --- HIGH-QUALITY MODERN UI --- */
@@ -131,13 +131,14 @@
       // CRASH RECOVERY
       // ==========================================
       window.onerror = function(msg, url, lineNo) {
+          console.error('Application error:', msg, url, lineNo);
           const contentBox = document.getElementById('appContent');
-          if(contentBox && contentBox.innerHTML.includes('Loading')) {
+          if (contentBox && contentBox.innerHTML.includes('Loading')) {
               contentBox.innerHTML = `
                   <div style="text-align:center; padding:40px; color:var(--danger);">
-                      <h2>⚠️ Startup Error</h2>
-                      <p style="color:#2c3e50;">Memory conflict detected. Please reset the cache.</p>
-                      <button class="btn btn-danger" onclick="localStorage.clear(); localforage.clear(); location.reload();" style="padding:15px 30px; font-size:18px; margin-top:20px;">Clear Cache & Restart App</button>
+                      <h2>⚠️ Application Error</h2>
+                      <p style="color:#2c3e50;">The application could not start. Your saved browser data has not been cleared.</p>
+                      <button class="btn btn-primary" onclick="location.reload()" style="padding:15px 30px; font-size:18px; margin-top:20px;">Reload Application</button>
                   </div>`;
           }
       };
@@ -321,19 +322,32 @@
       // ==========================================
       // 2. AUTHENTICATION & ROUTING 
       // ==========================================
-      window.onload = async function() {
+      // Show the login screen immediately. IndexedDB draft recovery is only
+      // needed for an already authenticated inspector session.
+      window.addEventListener('DOMContentLoaded', async function() {
           try {
               const session = localStorage.getItem('dam_app_session');
-              if (session) { appState.role = session; }
-
-              const isDraftLoaded = await checkAndLoadDraft();
-              if (!isDraftLoaded) {
-                  if (appState.role === 'admin') { renderAdminDashboard(); }
-                  else if (appState.role === 'inspector') { renderInspectorSetup(); }
-                  else { renderLogin(); }
+              const token = localStorage.getItem('dam_app_token');
+              if (!session || !token) {
+                  appState.role = null;
+                  renderLogin();
+                  return;
               }
-          } catch(e) { window.onerror(e.toString(), "index.html", 0); }
-      };
+
+              appState.role = session;
+              if (session === 'admin') {
+                  renderAdminDashboard();
+              } else if (session === 'inspector') {
+                  const isDraftLoaded = await checkAndLoadDraft();
+                  if (!isDraftLoaded) renderInspectorSetup();
+              } else {
+                  logout();
+              }
+          } catch(e) {
+              console.error('Application startup failed:', e);
+              renderLogin();
+          }
+      });
 
       function renderLogin() {
           document.getElementById('progressBar').style.width = "0%";
@@ -354,20 +368,29 @@
 
       async function handleLogin() {
           const u = document.getElementById('loginUser').value.trim();
-          const p = document.getElementById('loginPass').value.trim();
+          const p = document.getElementById('loginPass').value;
           const err = document.getElementById('loginErr');
           const btn = document.getElementById('loginBtn');
           
-          btn.innerText = "Authenticating..."; btn.disabled = true;
+          btn.innerText = "Connecting..."; btn.disabled = true;
+          err.style.display = 'none';
           
           try {
-              const response = await fetch('https://dam-api-1ix3.onrender.com/api/login', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ username: u, password: p })
-              });
+              const controller = new AbortController();
+              const timeoutId = setTimeout(() => controller.abort(), 90000);
+              let response;
+              try {
+                  response = await fetch('https://dam-api-1ix3.onrender.com/api/login', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ username: u, password: p }),
+                      signal: controller.signal
+                  });
+              } finally {
+                  clearTimeout(timeoutId);
+              }
               
-              const data = await response.json();
+              const data = await response.json().catch(() => ({}));
               
               if (response.ok && data.status === "success") {
                   appState.role = data.role;
@@ -381,10 +404,14 @@
                   err.style.display = 'block';
               }
           } catch(e) {
-              err.innerText = "Must be connected to internet for initial login.";
+              err.innerText = e.name === 'AbortError'
+                  ? "The server is taking too long to respond. It may be starting after inactivity. Please retry."
+                  : "Unable to reach the server. Check your connection and retry.";
               err.style.display = 'block';
+          } finally {
+              btn.innerText = "Sign In";
+              btn.disabled = false;
           }
-          btn.innerText = "Sign In"; btn.disabled = false;
       }
 
       function logout() { 
